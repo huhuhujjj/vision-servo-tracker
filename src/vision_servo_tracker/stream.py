@@ -65,7 +65,9 @@ class MjpegReader:
             try:
                 request = urllib.request.Request(self.url, headers={"User-Agent": "vision-servo-tracker"})
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    if "multipart/" not in response.headers.get("Content-Type", "").lower():
+                    content_type = response.headers.get("Content-Type", "").lower()
+                    # ffmpeg 的 HTTP listen 模式可输出 MJPEG 边界，但使用此通用类型。
+                    if "multipart/" not in content_type and content_type != "application/octet-stream":
                         raise ValueError("地址没有返回MJPEG视频流")
                     parser = JpegBuffer()
                     with self.condition:

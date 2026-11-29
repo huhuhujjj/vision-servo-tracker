@@ -13,7 +13,7 @@
 | 点选、解除锁定、慢速移动跟踪、LOST 后不自动换目标 | 已进行实机操作验证 |
 | 偏差计算、类别变化处理、过期点击拒绝 | 有逻辑测试 |
 | 树莓派 CPU / NCNN 部署与浏览器预览 | 代码已准备，尚未完成树莓派实机验收 |
-| PCA9685 与两台 MG996R 的独立供电、I²C 通信、单轴短时动作 | 已完成接线和初步实机测试；方向与闭环仍需校准 |
+| PCA9685 与两台 MG996R 的独立供电、I²C 通信、单轴短时动作 | 两轴 1450–1550 µs 短时测试通过；用户确认镜头与画面随两轴移动 |
 | 视觉偏差驱动云台、闭环跟随 | 尚未实现 |
 
 模型采用 Ultralytics 官方 COCO 预训练权重，没有进行模型训练、微调或无人机视角验证。快速移动、遮挡、手机转动后的类别变化和目标重新入画仍需测试。
@@ -26,7 +26,7 @@
 | --- | --- | --- |
 | <img src="docs/images/dual-axis-gimbal.jpg" alt="双轴云台侧面" width="220"> | <img src="docs/images/raspberry-pi-c922.jpg" alt="树莓派 5 与 C922" width="220"> | <img src="docs/images/pca9685-servos.jpg" alt="PCA9685 控制板与舵机接线" width="220"> |
 
-上方舵机控制俯仰，下方舵机控制水平转动；已分别验证两台舵机的短时动作。C922 画面经树莓派通过 Wi-Fi 转发到主机，已用于实时识别。摄像头随云台运动的画面位移及视觉闭环跟随仍需验证。
+上方舵机控制俯仰，下方舵机控制水平转动；两轴短时动作均已带动 C922 镜头与画面。C922 画面经树莓派通过 Wi-Fi 转发到主机，已用于实时识别。机械行程、持续供电负载和视觉闭环跟随仍需验证。
 
 ## Windows 运行
 
@@ -95,6 +95,17 @@ y  = dy / (height / 2)
    ```bash
    ustreamer --device=/dev/video0 --format=MJPEG --resolution=1280x720 --desired-fps=15 --host=127.0.0.1 --port=8080
    ```
+
+   若系统已有 ffmpeg 但没有 ustreamer，可临时使用：
+
+   ```bash
+   while true; do
+     ffmpeg -hide_banner -loglevel error -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 15 -i /dev/video0 -c:v copy -f mpjpeg -listen 1 http://127.0.0.1:8080/stream
+     sleep 1
+   done
+   ```
+
+   此模式一次只服务一个客户端；电脑端断开后，循环会重新等待连接。
 
 2. 电脑建立SSH转发，替换用户名和地址，保持终端打开：
 

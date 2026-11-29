@@ -31,6 +31,32 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             MjpegReader("file:///private/file")
 
+    def test_ffmpeg_octet_stream_response_provides_jpeg(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.end_headers()
+                self.wfile.write(b"--ffmpeg\r\nContent-type: image/jpeg\r\n\r\n\xff\xd8test\xff\xd9\r\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        reader = MjpegReader(f"http://127.0.0.1:{server.server_port}/stream", timeout=2)
+        try:
+            packet = reader.get(0, wait=3)
+            self.assertIsNotNone(packet)
+            self.assertEqual(packet.jpeg, b"\xff\xd8test\xff\xd9")
+        finally:
+            reader.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
     def test_reconnect_changes_generation_and_retains_only_latest_packet(self):
         disconnect = threading.Event()
         finish = threading.Event()
