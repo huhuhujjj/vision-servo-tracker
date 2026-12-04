@@ -120,6 +120,7 @@ class NetworkCamera:
         self.reader = MjpegReader(url, timeout)
         self.sequence = 0
         self.generation = 0
+        self.received_at = 0.0
         self.decode_failed = False
 
     def read(self):
@@ -131,6 +132,7 @@ class NetworkCamera:
         image = cv2.imdecode(np.frombuffer(packet.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
         self.sequence = packet.sequence
         self.generation = packet.generation
+        self.received_at = packet.received_at
         self.decode_failed = image is None
         return image is not None, image
 

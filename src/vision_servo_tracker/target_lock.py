@@ -58,6 +58,11 @@ class TargetLock:
         self.track_id = None
         self.selected_class = None
 
+    def select(self, detection: Detection) -> None:
+        """直接锁定一个检测结果，供自动追人使用。"""
+        self.track_id = detection.track_id
+        self.selected_class = detection.class_name
+
     def candidates(self, detections: list[Detection]) -> list[Detection]:
         return [d for d in detections
                 if (self.target_class == "any" or d.class_name == self.target_class) and d.valid]
