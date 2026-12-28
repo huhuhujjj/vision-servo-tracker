@@ -4,16 +4,20 @@
 
     {"cmd": "arm"}                          启用输出
     {"cmd": "drive", "pan": 1, "tilt": 0}   -1..1 的速度比例，正值脉宽增大
-    {"cmd": "off"}                          关闭输出
+    {"cmd": "fire"}                         继电器通电 0.5 秒（须已启用）
+    {"cmd": "cease"}                        提前断开继电器
+    {"cmd": "off"}                          关闭舵机输出并断开继电器
 
 启用后超过 --timeout 没有收到命令会关闭输出，需要重新启用。
 进程被 kill -9 或系统卡死时本程序无法关断 PCA9685，应断开舵机电源。
+继电器接 GPIO17（高电平吸合），另有独立的兜底进程在时限后断开它。
 """
 import argparse
 import json
 import os
 import queue
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -25,6 +29,9 @@ CENTER_US = 1500
 # 只是常见定位舵机的脉宽范围，不代表这台云台能走到；实际限位用启动参数收窄。
 HARD_MIN_US = 500
 HARD_MAX_US = 2500
+RELAY_GPIO = 17
+FIRE_S = 0.5  # 每次通电时长。
+FIRE_COOLDOWN_S = 1.0  # 两次之间的间隔，避免兜底进程与下一次重叠。
 MAX_STEP_S = 0.05  # 主循环卡顿后单次最多按 50ms 积分，避免位置突跳。
 
 
@@ -32,7 +39,11 @@ class FakeDriver:
     """不接硬件时使用，只记录输出。"""
     def __init__(self):
         self.outputs = {}
+        self.relay_on = False
         self.closed = False
+
+    def relay(self, on):
+        self.relay_on = on
 
     def write(self, channel, microseconds):
         self.outputs[channel] = microseconds
@@ -66,6 +77,7 @@ class PCA9685Driver:
         try:
             fcntl.ioctl(self.fd, 0x0703, address)  # I2C_SLAVE
             self._configure()
+            self.relay(False)
         except Exception:
             os.close(self.fd)
             self.lock_file.close()
@@ -108,6 +120,16 @@ class PCA9685Driver:
     def off(self, channel):
         self._write(self._base(channel) + 3, self.FULL_OFF)
 
+    def relay(self, on):
+        if on:
+            # 先安排独立的兜底断开：本程序即使被强杀，继电器也不会一直吸合。
+            subprocess.Popen(
+                ["sh", "-c", f"sleep {FIRE_S + 0.5}; pinctrl set {RELAY_GPIO} op dl"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+        subprocess.run(["pinctrl", "set", str(RELAY_GPIO), "op", "dh" if on else "dl"],
+                       check=True, timeout=1, stdout=subprocess.DEVNULL)
+
     def close(self):
         os.close(self.fd)
         self.lock_file.close()
@@ -135,6 +157,8 @@ class GimbalController:
         self.motion = {axis: 0 for axis in CHANNELS}
         self.armed = False
         self.reason = "not_armed"
+        self.fire_until = None
+        self.ready_at = 0.0
         self.last_command = 0.0
         self.last_tick = 0.0
 
@@ -143,6 +167,11 @@ class GimbalController:
         self.reason = reason
         self.motion = {axis: 0 for axis in CHANNELS}
         error = None
+        self.fire_until = None
+        try:
+            self.driver.relay(False)
+        except (OSError, subprocess.SubprocessError) as exc:  # 继续关闭舵机。
+            error = exc
         for channel in CHANNELS.values():
             try:
                 self.driver.off(channel)
@@ -151,6 +180,12 @@ class GimbalController:
         self.output.clear()
         if error:
             raise error
+
+    def cease(self, now):
+        if self.fire_until is not None:
+            self.driver.relay(False)
+            self.fire_until = None
+            self.ready_at = now + FIRE_COOLDOWN_S
 
     def _apply(self):
         for axis, channel in CHANNELS.items():
@@ -175,6 +210,13 @@ class GimbalController:
             elif self.armed:
                 self.motion = values
                 self.last_command = now
+        elif command == "fire":
+            # 通电中的重复请求不会延长时间。
+            if self.armed and self.fire_until is None and now >= self.ready_at:
+                self.driver.relay(True)
+                self.fire_until = now + FIRE_S
+        elif command == "cease":
+            self.cease(now)
         elif command == "off":
             self.disarm("stopped")
         else:
@@ -186,6 +228,8 @@ class GimbalController:
         if now - self.last_command > self.timeout:
             self.disarm("timeout")
             return
+        if self.fire_until is not None and now >= self.fire_until:
+            self.cease(now)
         elapsed = max(0.0, min(MAX_STEP_S, now - self.last_tick))
         self.last_tick = now
         for axis in CHANNELS:
@@ -197,7 +241,8 @@ class GimbalController:
     def status(self):
         return {"event": "status", "armed": self.armed, "reason": self.reason,
                 "pan_us": round(self.position["pan"]),
-                "tilt_us": round(self.position["tilt"])}
+                "tilt_us": round(self.position["tilt"]),
+                "firing": self.fire_until is not None}
 
 
 def run(controller, source, sink, stop):

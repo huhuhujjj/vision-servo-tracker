@@ -48,6 +48,20 @@ def motion_from_stick(stick):
     return round(-x, 3) + 0.0, round(-y, 3) + 0.0
 
 
+PERSON_NOTICE_S = 1.0  # 画面里出现过人之后，提示保留这么久。
+
+
+def fire_block_reason(*, armed, video_age, following):
+    """返回不能发射的原因；None 表示可以。装置只喷空气，画面有人时仅提示。"""
+    if not armed:
+        return "先启用舵机再发射"
+    if video_age > FOLLOW_MAX_AGE_S:
+        return "画面中断或过旧，不能发射"
+    if following:
+        return "自动跟随中不能发射"
+    return None
+
+
 def manual_speed(held_seconds):
     """手动变速：刚按下为最高速度的 25%，按住约 1 秒升到全速。"""
     return min(1.0, 0.25 + 0.75 * max(0.0, held_seconds))
@@ -175,6 +189,8 @@ class ManualApp:
         self.photo = None
         self.message = ""
         self.closed = False
+        self.person_at = float("-inf")  # 最近一次在画面里看到人的时间
+        self.space_down = False  # 按住空格的自动重复只算一次
 
         root.title("云台控制")
         # 边框和内边距置零，鼠标坐标才能直接换算成图像坐标。
@@ -189,14 +205,16 @@ class ManualApp:
                                justify="left", anchor="nw", wraplength=240)
         self.status.pack()
         buttons = {}
-        for name, text, action in (("arm", "启用舵机 (Enter)", self.arm),
-                                   ("stop", "停止 (空格 / Esc)", self.stop),
+        for name, text, action in (("fire", "发射 0.5 秒 (空格)", self.fire),
+                                   ("arm", "启用舵机 (Enter)", self.arm),
+                                   ("stop", "停止 (Esc)", self.stop),
                                    ("person", "开启自动追人 (G)", self.toggle_person),
                                    ("follow", "开启点选跟随 (F)", self.toggle_follow),
                                    ("release", "解除目标 (R)", self.release_target)):
             buttons[name] = tk.Button(panel, text=text, command=action, width=20, takefocus=0)
             buttons[name].pack(pady=2)
         self.follow_button = buttons["follow"]
+        self.fire_button = buttons["fire"]
         self.person_button = buttons["person"]
 
         pad = tk.Frame(panel)
@@ -213,10 +231,7 @@ class ManualApp:
         self.idle_color = self.pad["w"].cget("bg")
 
         tk.Label(panel, justify="left", wraplength=240,
-                 text="G 自动找人跟随；或点框后按 F。\n按住 WASD 手动移动，Q 退出。\n"
-                      "手柄：左摇杆/十字键移动，A 启用，B 停止，\n"
-                      "X 追人，Y 点选跟随，View 解除目标。\n"
-                      "首次启用时两轴立即转到 1500 µs。").pack()
+                 text="G 追人；点框后按 F 跟随。WASD 移动。\n空格发射 0.5 秒，Esc 停止，Q 退出。\n手柄：左摇杆/十字键移动，A 启用，B 停止，\nX 追人，Y 点选跟随，View 解除目标。\n首次启用时两轴立即转到 1500 µs。").pack()
 
         root.bind("<KeyPress>", self.key_down)
         root.bind("<KeyRelease>", self.key_up)
@@ -230,6 +245,20 @@ class ManualApp:
             self.pressed.clear()
             self.message = ""
             self.link.send("arm")
+
+    def fire_blocked(self):
+        now = time.monotonic()
+        return fire_block_reason(
+            armed=self.link.connected() and bool(self.link.status.get("armed")),
+            video_age=now - self.frame_at, following=self.following)
+
+    def fire(self):
+        reason = self.fire_blocked()
+        if reason:
+            self.message = reason
+            return
+        self.message = ""
+        self.link.send("fire")
 
     def stop(self):
         self.pressed.clear()
@@ -317,6 +346,10 @@ class ManualApp:
             color = "#7bd88f" if active[key] else self.idle_color
             # Windows 上鼠标按住时显示 activebackground，两个颜色要一起改。
             button.configure(bg=color, activebackground=color)
+        firing = bool(self.link.status.get("firing"))
+        color = "#ff9d5c" if firing else self.idle_color
+        self.fire_button.configure(text="发射中…" if firing else "发射 0.5 秒 (空格)",
+                                   bg=color, activebackground=color)
         for button, on, name in ((self.person_button, self.tracker.active, "自动追人 (G)"),
                                  (self.follow_button, self.follower.engaged, "点选跟随 (F)")):
             color = "#7bd88f" if on else self.idle_color
@@ -327,7 +360,11 @@ class ManualApp:
         key = event.keysym.lower()
         if key == "return":
             self.arm()
-        elif key in ("space", "escape"):
+        elif key == "space":
+            if not self.space_down:
+                self.space_down = True
+                self.fire()
+        elif key == "escape":
             self.stop()
         elif key == "f":
             self.toggle_follow()
@@ -341,6 +378,8 @@ class ManualApp:
             self.pressed.add(key)
 
     def key_up(self, event):
+        if event.keysym.lower() == "space":
+            self.space_down = False
         self.pressed.discard(event.keysym.lower())
 
     def show_frame(self):
@@ -364,6 +403,8 @@ class ManualApp:
         self.detections = result.detections
         height, width = result.frame.shape[:2]
         self.frame_size = (width, height)
+        if any(found.class_name == "person" for found in self.detections):
+            self.person_at = time.monotonic()
         self.tracker.observe(self.detections)
         self.observe()
         scale = VIEW_WIDTH / width
@@ -393,6 +434,7 @@ class ManualApp:
             self.focused = False
         if not self.focused:
             self.pressed.clear()
+            self.space_down = False
 
     def read_gamepad(self):
         """读取手柄并处理按下的按键。B（停止）不受窗口焦点限制。"""
@@ -449,6 +491,11 @@ class ManualApp:
         self.motion = motion
         # 同时作为心跳：界面卡住时树莓派会超时关断。
         self.link.send("drive", pan=motion[0], tilt=motion[1])
+        if self.link.status.get("firing"):
+            reason = self.fire_blocked() or (None if self.focused else "窗口失去焦点，已断开")
+            if reason:
+                self.message = reason
+                self.link.send("cease")
 
     def describe(self):
         if self.link.error:
@@ -477,9 +524,11 @@ class ManualApp:
             follow = "点选目标"
         if self.following and self.follower.at_range:
             follow += "（已到范围边缘）"
+        near = time.monotonic() - self.person_at < PERSON_NOTICE_S
+        notice = "注意：画面里有人" if near else ""
         return "\n".join((label, f"水平 {status.get('pan_us')} µs",
                           f"俯仰 {status.get('tilt_us')} µs", video,
-                          f"目标：{target}", f"自动跟随：{follow}", self.message))
+                          f"目标：{target}", f"自动跟随：{follow}", self.message or notice))
 
     def tick(self):
         if self.closed:

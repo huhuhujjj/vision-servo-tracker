@@ -108,7 +108,8 @@ class DriverTests(unittest.TestCase):
             patcher = patch(f"vision_servo_tracker.servo.{target}", value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        with patch.dict(sys.modules, {"fcntl": MagicMock()}), patch("builtins.open", mock_open()):
+        with patch.dict(sys.modules, {"fcntl": MagicMock()}), patch("builtins.open", mock_open()), \
+                patch.object(servo.subprocess, "run"):
             return servo.PCA9685Driver()
 
     def test_registers_for_pulse_and_off(self):
